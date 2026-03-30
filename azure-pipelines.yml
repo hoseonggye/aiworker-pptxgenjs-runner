@@ -8,7 +8,7 @@ trigger:
       - dev
 
 pool:
-  name: Default
+  name: 'Default'
   
 pr:
   branches:
