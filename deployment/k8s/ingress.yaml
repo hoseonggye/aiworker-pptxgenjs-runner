@@ -1,0 +1,26 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aiworker-pptxgenjs-runner
+  namespace: aiworker-tools
+  labels:
+    app: aiworker-pptxgenjs-runner
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: nginx
+  tls:
+  - hosts:
+    - pptxgenjs-runner-dev.4.230.72.248.nip.io
+    secretName: aiworker-pptxgenjs-runner-web-tls
+  rules:
+  - host: pptxgenjs-runner-dev.4.230.72.248.nip.io
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: aiworker-pptxgenjs-runner
+            port:
+              number: 8002

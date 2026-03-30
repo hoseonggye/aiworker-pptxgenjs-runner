@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aiworker-pptxgenjs-runner
+  namespace: aiworker-tools
+  labels:
+    app: aiworker-pptxgenjs-runner
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: aiworker-pptxgenjs-runner
+  template:
+    metadata:
+      labels:
+        app: aiworker-pptxgenjs-runner
+    spec:
+      containers:
+      - name: aiworker-pptxgenjs-runner
+        image: agenticaidevacr45141.azurecr.io/aiworker-pptxgenjs-runner:latest
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8002
+          protocol: TCP
+        resources:
+          requests:
+            cpu: "50m"
+            memory: "256Mi"
+          limits:
+            cpu: "200m"
+            memory: "500Mi"

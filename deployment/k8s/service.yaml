@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: aiworker-pptxgenjs-runner
+  namespace: aiworker-tools
+  labels:
+    app: aiworker-pptxgenjs-runner
+spec:
+  type: ClusterIP
+  ports:
+  - port: 8002
+    targetPort: 8002
+    name: http
+  selector:
+    app: aiworker-pptxgenjs-runner
