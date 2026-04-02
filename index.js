@@ -32,6 +32,11 @@ app.post("/run", async (req, res) => {
   }
 
   const runId = uuidv4();
+  const t0 = Date.now();
+  const lap = (label) => console.log(`[RUN ${runId}] [TIMING] ${label}: ${Date.now() - t0}ms`);
+
+  console.log(`[RUN ${runId}] Started (images: ${Object.keys(images).length}, codeLen: ${code.length})`);
+
   const workDir = path.join(os.tmpdir(), "pptxgen", runId);
   fs.mkdirSync(workDir, { recursive: true });
 
@@ -45,11 +50,12 @@ app.post("/run", async (req, res) => {
       fs.writeFileSync(imgPath, Buffer.from(b64, "base64"));
       imageMap[name] = imgPath;
     }
+    lap("images written");
 
     // Build the wrapper script
     const wrapper = buildWrapper(code, imageMap);
-
     fs.writeFileSync(scriptPath, wrapper);
+    lap("wrapper built and written");
 
     // Log the generated script for debugging
     console.log(`\n${"=".repeat(60)}`);
@@ -67,8 +73,10 @@ app.post("/run", async (req, res) => {
         timeout: 60000,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      lap("script execution done");
       console.log(`[RUN ${runId}] Script stdout:`, execResult?.toString() || "(empty)");
     } catch (execErr) {
+      lap("script execution failed");
       const stderr = execErr.stderr ? execErr.stderr.toString() : "";
       const stdout = execErr.stdout ? execErr.stdout.toString() : "";
       console.error(`[RUN ${runId}] Script FAILED`);
@@ -104,9 +112,11 @@ app.post("/run", async (req, res) => {
 
     console.log(`[RUN ${runId}] Success! Sending ${pptxFile}`);
     const pptxBuffer = fs.readFileSync(path.join(workDir, pptxFile));
+    lap(`pptx read (${pptxBuffer.length} bytes)`);
     res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.presentationml.presentation");
     res.setHeader("Content-Disposition", `attachment; filename="output.pptx"`);
     res.send(pptxBuffer);
+    lap("response sent");
   } catch (err) {
     console.error(`[RUN] Unexpected error:`, err);
     return res.status(500).json({
@@ -118,6 +128,7 @@ app.post("/run", async (req, res) => {
     try {
       fs.rmSync(workDir, { recursive: true, force: true });
     } catch (_) {}
+    lap("total (including cleanup)");
   }
 });
 
