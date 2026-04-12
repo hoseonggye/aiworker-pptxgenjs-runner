@@ -111,7 +111,8 @@ app.post("/run", async (req, res) => {
     }
 
     console.log(`[RUN ${runId}] Success! Sending ${pptxFile}`);
-    const pptxBuffer = fs.readFileSync(path.join(workDir, pptxFile));
+    let pptxBuffer = fs.readFileSync(path.join(workDir, pptxFile));
+    pptxBuffer = await patchPptx(pptxBuffer, runId);
     lap(`pptx read (${pptxBuffer.length} bytes)`);
     res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.presentationml.presentation");
     res.setHeader("Content-Disposition", `attachment; filename="output.pptx"`);
@@ -131,6 +132,227 @@ app.post("/run", async (req, res) => {
     lap("total (including cleanup)");
   }
 });
+
+/**
+ * Fix a PPTXGenJS v3 bug where [Content_Types].xml gets one slideMasterN.xml
+ * Override entry per slide instead of per actual master file, producing ghost
+ * references that make PowerPoint/LibreOffice prompt for repair.
+ *
+ * Strategy: load the ZIP, collect which slideMasterN.xml files actually exist,
+ * then strip any Override entry whose file is absent.
+ */
+async function patchPptx(pptxBuffer, runId) {
+  let JSZip;
+  try {
+    JSZip = require("jszip");
+  } catch (_) {
+    console.warn(`[RUN ${runId}] jszip not available — skipping PPTX patch`);
+    return pptxBuffer;
+  }
+
+  try {
+    const zip = await JSZip.loadAsync(pptxBuffer);
+    let changed = false;
+
+    // ── Fix 1: Remove ghost slideMaster entries from [Content_Types].xml ──
+    const existingMasters = new Set(
+      Object.keys(zip.files).filter(
+        (f) =>
+          /^ppt\/slideMasters\/slideMaster\d+\.xml$/.test(f) &&
+          !zip.files[f].dir
+      )
+    );
+
+    const ctFile = zip.files["[Content_Types].xml"];
+    if (ctFile) {
+      const ctXml = await ctFile.async("string");
+      const ctPatched = ctXml.replace(
+        /<Override[^>]*PartName="\/ppt\/slideMasters\/(slideMaster\d+\.xml)"[^>]*\/>/g,
+        (match, filename) => {
+          const zipPath = `ppt/slideMasters/${filename}`;
+          if (existingMasters.has(zipPath)) return match;
+          console.log(`[RUN ${runId}] patch: removing ghost Content_Types entry for ${filename}`);
+          changed = true;
+          return "";
+        }
+      );
+      if (ctPatched !== ctXml) {
+        zip.file("[Content_Types].xml", ctPatched);
+      }
+    }
+
+    // ── Fix 2: Deduplicate cNvPr id values within each slide ──
+    // PPTXGenJS can assign the same id to a Table and a preceding shape,
+    // which makes PowerPoint prompt for repair.
+    const slideFiles = Object.keys(zip.files).filter(
+      (f) => /^ppt\/slides\/slide\d+\.xml$/.test(f)
+    );
+    for (const sf of slideFiles) {
+      const xml = await zip.files[sf].async("string");
+      const seen = new Set();
+      let maxId = 0;
+      let hasDupe = false;
+
+      // First pass: find max id and detect duplicates
+      xml.replace(/(<[^>]*cNvPr[^>]*) id="(\d+)"/g, (_, _pre, idStr) => {
+        const id = parseInt(idStr, 10);
+        if (id > maxId) maxId = id;
+        if (seen.has(id)) hasDupe = true;
+        seen.add(id);
+        return _;
+      });
+
+      if (!hasDupe) continue;
+
+      // Second pass: reassign duplicate ids
+      const usedIds = new Set();
+      let nextId = maxId + 1;
+      const fixed = xml.replace(
+        /(<[^>]*cNvPr[^>]*) id="(\d+)"/g,
+        (match, prefix, idStr) => {
+          const id = parseInt(idStr, 10);
+          if (!usedIds.has(id)) {
+            usedIds.add(id);
+            return match;
+          }
+          // Duplicate — assign a new unique id
+          const newId = nextId++;
+          usedIds.add(newId);
+          console.log(`[RUN ${runId}] patch ${sf}: cNvPr id ${id} -> ${newId} (dedup)`);
+          changed = true;
+          return `${prefix} id="${newId}"`;
+        }
+      );
+      zip.file(sf, fixed);
+    }
+
+    // ── Fix 3: Clamp out-of-range OOXML attribute values in slides ──
+    // LLM-generated code can produce shadow/effect properties with values
+    // exceeding OOXML spec limits (e.g. alpha > 100000, dir > 21600000),
+    // which makes PowerPoint prompt for repair.
+    const xmlFiles = Object.keys(zip.files).filter(
+      (f) => /^ppt\/(slides|slideLayouts|slideMasters)\/[^/]+\.xml$/.test(f)
+    );
+    const clampRules = [
+      // a:alpha val — percentage × 1000, range 0..100000
+      { re: /(<a:alpha\s+val=")(\d+)(")/g, max: 100000 },
+      // blurRad — EMUs, max 2147483647 but practical limit ~20M
+      { re: /(blurRad=")(\d+)(")/g, max: 20000000 },
+      // dist — EMUs
+      { re: /((?:^|[\s"])dist=")(\d+)(")/g, max: 20000000 },
+      // dir — 60000ths of a degree, max 21600000 (360°)
+      { re: /((?:^|[\s"])dir=")(\d+)(")/g, max: 21600000 },
+    ];
+    for (const xf of xmlFiles) {
+      let xml = await zip.files[xf].async("string");
+      let fileChanged = false;
+      for (const rule of clampRules) {
+        xml = xml.replace(rule.re, (match, pre, valStr, post) => {
+          const val = parseInt(valStr, 10);
+          if (val <= rule.max) return match;
+          const clamped = Math.min(val, rule.max);
+          console.log(`[RUN ${runId}] patch ${xf}: clamped ${pre.trim()}${val} -> ${clamped}`);
+          changed = true;
+          fileChanged = true;
+          return `${pre}${clamped}${post}`;
+        });
+      }
+      if (fileChanged) zip.file(xf, xml);
+    }
+
+    // ── Fix 4: Add missing <a:effectLst/> in <p:bgPr> and fix empty <a:ln> ──
+    // PPTXGenJS omits <a:effectLst/> after fill in <p:bgPr> and generates
+    // empty <a:ln></a:ln> without children.  PowerPoint may flag these.
+    const allXmlFiles = Object.keys(zip.files).filter(
+      (f) => /^ppt\/.*\.xml$/.test(f) && !f.includes("/_rels/")
+    );
+    for (const xf of allXmlFiles) {
+      let xml = await zip.files[xf].async("string");
+      let fileChanged = false;
+
+      // 4a. <p:bgPr> must have <a:effectLst/> after its fill element
+      if (xml.includes("<p:bgPr>") && !/<p:bgPr>[^]*?<a:effectLst/s.test(xml)) {
+        const before = xml;
+        xml = xml.replace(/<\/a:(?:solidFill|gradFill|blipFill|pattFill|grpFill)>\s*<\/p:bgPr>/g,
+          (match) => {
+            if (match.includes("effectLst")) return match;
+            return match.replace("</p:bgPr>", "<a:effectLst/></p:bgPr>");
+          }
+        );
+        if (xml !== before) {
+          console.log(`[RUN ${runId}] patch ${xf}: added missing <a:effectLst/> in <p:bgPr>`);
+          changed = true;
+          fileChanged = true;
+        }
+      }
+
+      // 4b. Empty <a:ln></a:ln> or <a:ln/> → <a:ln><a:noFill/></a:ln>
+      if (xml.includes("<a:ln></a:ln>") || xml.includes("<a:ln/>")) {
+        xml = xml.replace(/<a:ln><\/a:ln>/g, "<a:ln><a:noFill/></a:ln>");
+        xml = xml.replace(/<a:ln\/>/g, "<a:ln><a:noFill/></a:ln>");
+        console.log(`[RUN ${runId}] patch ${xf}: fixed empty <a:ln> elements`);
+        changed = true;
+        fileChanged = true;
+      }
+
+      // 4c. Empty <a:tblPr/> → inject "No Style, No Grid" table style
+      // PowerPoint requires <a:tableStyleId> inside <a:tblPr>; without it
+      // the file is flagged for repair.
+      const tblStyleTag = '<a:tableStyleId>{2D5ABB26-0587-4C30-8999-92F81FD0307C}</a:tableStyleId>';
+      if (xml.includes("<a:tblPr/>") || /<a:tblPr>\s*<\/a:tblPr>/.test(xml)) {
+        xml = xml.replace(/<a:tblPr\/>/g, `<a:tblPr firstRow="1" bandRow="1">${tblStyleTag}</a:tblPr>`);
+        xml = xml.replace(/<a:tblPr>\s*<\/a:tblPr>/g, `<a:tblPr firstRow="1" bandRow="1">${tblStyleTag}</a:tblPr>`);
+        console.log(`[RUN ${runId}] patch ${xf}: injected tableStyleId into empty <a:tblPr>`);
+        changed = true;
+        fileChanged = true;
+      }
+
+      // 4d. Invalid anchor values — OOXML only accepts "t", "ctr", "b"
+      // PptxGenJS passes valign:'mid'/'bot'/'center' through verbatim.
+      if (/anchor="(?:mid|bot|center)"/.test(xml)) {
+        xml = xml.replace(/anchor="mid"/g, 'anchor="ctr"');
+        xml = xml.replace(/anchor="bot"/g, 'anchor="b"');
+        xml = xml.replace(/anchor="center"/g, 'anchor="ctr"');
+        console.log(`[RUN ${runId}] patch ${xf}: fixed invalid anchor values`);
+        changed = true;
+        fileChanged = true;
+      }
+
+      if (fileChanged) zip.file(xf, xml);
+    }
+
+    // ── Fix 5: Replace fake PNG files (SVG data saved with .png extension) ──
+    // PptxGenJS v4+ creates dual PNG+SVG references for SVG images, but without
+    // a rasterizer (sharp/canvas) it copies raw SVG bytes into the .png file.
+    // PowerPoint expects valid PNG binary data → flags the file for repair.
+    // Fix: replace fake PNGs with a valid 1x1 transparent PNG fallback.
+    // Modern PowerPoint (2019+) will still use the real SVG via <asvg:svgBlip>.
+    const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const FALLBACK_PNG = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIABQABNjN9GQAAAABJRU5ErkJggg==",
+      "base64"
+    );
+    for (const filePath of Object.keys(zip.files)) {
+      if (!filePath.startsWith("ppt/media/") || !filePath.endsWith(".png")) continue;
+      const entry = zip.file(filePath);
+      if (!entry) continue;
+      const data = await entry.async("nodebuffer");
+      if (data.length >= 8 && data.subarray(0, 8).equals(PNG_MAGIC)) continue;
+      console.log(`[RUN ${runId}] patch: replacing fake PNG with valid fallback: ${filePath} (${data.length} bytes of non-PNG data)`);
+      zip.file(filePath, FALLBACK_PNG);
+      changed = true;
+    }
+
+    if (!changed) return pptxBuffer;
+
+    const fixed = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+    console.log(`[RUN ${runId}] PPTX patched successfully`);
+    return fixed;
+  } catch (err) {
+    console.warn(`[RUN ${runId}] PPTX patch failed (returning original):`, err.message);
+    return pptxBuffer;
+  }
+}
 
 /**
  * Build the wrapper script that sandboxes LLM-generated code.
