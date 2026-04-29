@@ -43,14 +43,46 @@ app.post("/run", async (req, res) => {
   const scriptPath = path.join(workDir, "script.js");
 
   try {
-    // Write base64 images to temp files so code can reference them
+    // Write base64 images to temp files or stream download URLs
     const imageMap = {};
-    for (const [name, b64] of Object.entries(images)) {
+    const downloadTasks = [];
+    
+    // Polyfill stream pipeline for Native fetch
+    const { Readable } = require('stream');
+    const { pipeline } = require('stream/promises');
+
+    for (const [name, val] of Object.entries(images)) {
       const imgPath = path.join(workDir, name);
-      fs.writeFileSync(imgPath, Buffer.from(b64, "base64"));
       imageMap[name] = imgPath;
+      
+      if (val.startsWith("http://") || val.startsWith("https://")) {
+        downloadTasks.push(async () => {
+          const res = await fetch(val);
+          if (!res.ok) throw new Error(`Failed to fetch ${val}: ${res.statusText}`);
+          const dest = fs.createWriteStream(imgPath);
+          await pipeline(Readable.fromWeb(res.body), dest);
+        });
+      } else {
+        fs.writeFileSync(imgPath, Buffer.from(val, "base64"));
+      }
     }
-    lap("images written");
+
+    // Limit concurrent downloads to prevent socket exhaustion
+    const CONCURRENCY_LIMIT = 3;
+    const executing = new Set();
+    const results = [];
+    
+    for (const task of downloadTasks) {
+      const p = task().then(() => executing.delete(p));
+      executing.add(p);
+      results.push(p);
+      if (executing.size >= CONCURRENCY_LIMIT) {
+        await Promise.race(executing);
+      }
+    }
+    await Promise.all(results);
+    
+    lap("images written/downloaded");
 
     // Build the wrapper script
     const wrapper = buildWrapper(code, imageMap);
