@@ -57,10 +57,10 @@ app.post("/run", async (req, res) => {
       
       if (val.startsWith("http://") || val.startsWith("https://")) {
         downloadTasks.push(async () => {
-          const res = await fetch(val);
-          if (!res.ok) throw new Error(`Failed to fetch ${val}: ${res.statusText}`);
+          const fetchRes = await fetch(val);
+          if (!fetchRes.ok) throw new Error(`Failed to fetch ${val}: ${fetchRes.statusText}`);
           const dest = fs.createWriteStream(imgPath);
-          await pipeline(Readable.fromWeb(res.body), dest);
+          await pipeline(Readable.fromWeb(fetchRes.body), dest);
         });
       } else {
         fs.writeFileSync(imgPath, Buffer.from(val, "base64"));
