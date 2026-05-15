@@ -17,6 +17,11 @@ COPY index.js .
 # Create temp directory for PPTX generation
 RUN mkdir -p /tmp/pptxgen
 
+# Runtime env vars
+ENV PORT=8002
+# Required for /render endpoint — URL of aiworker-pptx-converter
+# ENV CONVERTER_URL=http://pptx-converter:8001
+
 EXPOSE 8002
 
 CMD ["node", "index.js"]

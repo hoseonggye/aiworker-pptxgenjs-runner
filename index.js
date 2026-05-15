@@ -50,6 +50,23 @@ app.post("/run", async (req, res) => {
       fs.writeFileSync(imgPath, Buffer.from(b64, "base64"));
       imageMap[name] = imgPath;
     }
+
+    // URL-based images (additive — base64 takes precedence for the same name)
+    const image_urls = req.body.image_urls || {};
+    for (const [name, url] of Object.entries(image_urls)) {
+      if (name in imageMap) continue;
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = Buffer.from(await resp.arrayBuffer());
+        const imgPath = path.join(workDir, name);
+        fs.writeFileSync(imgPath, buf);
+        imageMap[name] = imgPath;
+        console.log(`[RUN ${runId}] fetched image_url: ${name} (${buf.length} bytes)`);
+      } catch (err) {
+        console.warn(`[RUN ${runId}] failed to fetch image_url ${name}: ${err.message} — skipping`);
+      }
+    }
     lap("images written");
 
     // Build the wrapper script
@@ -130,6 +147,144 @@ app.post("/run", async (req, res) => {
       fs.rmSync(workDir, { recursive: true, force: true });
     } catch (_) {}
     lap("total (including cleanup)");
+  }
+});
+
+/**
+ * POST /render
+ * Body: {
+ *   preamble_code: string,    // PPTXGenJS init + defineSlideMaster
+ *   slide_code: string,       // single slide: addSlide() + content
+ *   image_urls?: {            // {filename: url} — fetched at render time
+ *     [name: string]: string
+ *   }
+ * }
+ * Returns: image/png bytes (first slide rendered as PNG)
+ */
+app.post("/render", async (req, res) => {
+  const { preamble_code, slide_code, image_urls = {} } = req.body;
+
+  if (!preamble_code || typeof preamble_code !== "string") {
+    return res.status(400).json({ error: "preamble_code is required" });
+  }
+  if (!slide_code || typeof slide_code !== "string") {
+    return res.status(400).json({ error: "slide_code is required" });
+  }
+
+  const CONVERTER_URL = process.env.CONVERTER_URL;
+  if (!CONVERTER_URL) {
+    return res.status(500).json({ error: "CONVERTER_URL env var not set" });
+  }
+
+  const runId = uuidv4();
+  const t0 = Date.now();
+  const lap = (label) => console.log(`[RENDER ${runId}] [TIMING] ${label}: ${Date.now() - t0}ms`);
+
+  console.log(`[RENDER ${runId}] Started`);
+
+  const workDir = path.join(os.tmpdir(), "pptxgen", runId);
+  fs.mkdirSync(workDir, { recursive: true });
+
+  try {
+    // 1. Fetch image URLs → temp files
+    const imageMap = {};
+    for (const [name, url] of Object.entries(image_urls)) {
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = Buffer.from(await resp.arrayBuffer());
+        const imgPath = path.join(workDir, name);
+        fs.writeFileSync(imgPath, buf);
+        imageMap[name] = imgPath;
+      } catch (err) {
+        console.warn(`[RENDER ${runId}] failed to fetch ${name}: ${err.message} — skipping`);
+      }
+    }
+    lap("images fetched");
+
+    // 2. Combine preamble + single slide → run via pptxgenjs
+    const combinedCode = `${preamble_code}\n${slide_code}`;
+    const scriptPath = path.join(workDir, "script.js");
+    fs.writeFileSync(scriptPath, buildWrapper(combinedCode, imageMap));
+
+    try {
+      execSync(`node "${scriptPath}"`, {
+        cwd: workDir,
+        env: { ...process.env, NODE_PATH: path.join(__dirname, "node_modules") },
+        timeout: 60000,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (execErr) {
+      const stderr = execErr.stderr?.toString() || "";
+      console.error(`[RENDER ${runId}] Script FAILED: ${stderr}`);
+      return res.status(500).json({
+        error: "Script execution failed",
+        details: stderr || execErr.message,
+        runId,
+      });
+    }
+    lap("pptxgenjs executed");
+
+    // 3. Pick up .pptx output
+    const files = fs.readdirSync(workDir);
+    const pptxFile = files.find((f) => f.endsWith(".pptx"));
+    if (!pptxFile) {
+      return res.status(500).json({ error: "No .pptx file produced", runId });
+    }
+
+    let pptxBuffer = fs.readFileSync(path.join(workDir, pptxFile));
+    pptxBuffer = await patchPptx(pptxBuffer, runId);
+    lap("pptx patched");
+
+    // 4. Convert PPTX → PNG via aiworker-pptx-converter
+    const formData = new FormData();
+    const blob = new Blob([pptxBuffer], {
+      type: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    });
+    formData.append("file", blob, "presentation.pptx");
+
+    let convertResp;
+    try {
+      convertResp = await fetch(`${CONVERTER_URL}/convert-slides`, {
+        method: "POST",
+        body: formData,
+      });
+      if (!convertResp.ok) {
+        const errText = await convertResp.text();
+        throw new Error(`Converter ${convertResp.status}: ${errText}`);
+      }
+    } catch (err) {
+      console.error(`[RENDER ${runId}] Converter call failed: ${err.message}`);
+      return res.status(500).json({
+        error: "PNG conversion failed",
+        details: err.message,
+        runId,
+      });
+    }
+    lap("converter called");
+
+    // 5. Extract first slide PNG from converter response
+    // Converter returns: { slides: [{ index, base64_png, ... }, ...] }
+    const converterJson = await convertResp.json();
+    const slides = converterJson.slides || [];
+    if (slides.length === 0) {
+      return res.status(500).json({ error: "Converter returned no slides", runId });
+    }
+
+    const pngBase64 = slides[0].base64_png;
+    const pngBytes = Buffer.from(pngBase64, "base64");
+    lap("png extracted");
+
+    res.setHeader("Content-Type", "image/png");
+    res.send(pngBytes);
+    lap("response sent");
+  } catch (err) {
+    console.error(`[RENDER ${runId}] Unexpected error:`, err);
+    return res.status(500).json({ error: "Unexpected error", details: err.message });
+  } finally {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch (_) {}
   }
 });
 
@@ -355,6 +510,70 @@ async function patchPptx(pptxBuffer, runId) {
 }
 
 /**
+ * Escape literal newlines/CRs inside single- and double-quoted JS string
+ * literals so that LLM-generated code with Python/JSON-decoded \n chars
+ * doesn't produce a SyntaxError when written to a .js file.
+ * Template literals (backtick strings) and comments are passed through unchanged.
+ */
+function escapeLiteralNewlinesInStrings(code) {
+  let result = '';
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    // Line comment — pass through to end of line
+    if (ch === '/' && code[i + 1] === '/') {
+      const end = code.indexOf('\n', i);
+      if (end === -1) { result += code.slice(i); break; }
+      result += code.slice(i, end + 1);
+      i = end + 1;
+      continue;
+    }
+    // Block comment — pass through
+    if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      if (end === -1) { result += code.slice(i); break; }
+      result += code.slice(i, end + 2);
+      i = end + 2;
+      continue;
+    }
+    // Template literal — pass through as-is (backtick strings allow real newlines)
+    if (ch === '`') {
+      let j = i + 1;
+      let depth = 1;
+      while (j < code.length && depth > 0) {
+        const c = code[j];
+        if (c === '\\') { j += 2; continue; }
+        if (c === '`') { depth--; j++; continue; }
+        j++;
+      }
+      result += code.slice(i, j);
+      i = j;
+      continue;
+    }
+    // Single or double quoted string — escape any literal newlines inside
+    if (ch === "'" || ch === '"') {
+      let str = ch;
+      let j = i + 1;
+      while (j < code.length) {
+        const c = code[j];
+        if (c === '\\') { str += code.slice(j, j + 2); j += 2; continue; }
+        if (c === '\r') { str += '\\r'; j++; continue; }
+        if (c === '\n') { str += '\\n'; j++; continue; }
+        str += c;
+        j++;
+        if (c === ch) break;
+      }
+      result += str;
+      i = j;
+      continue;
+    }
+    result += ch;
+    i++;
+  }
+  return result;
+}
+
+/**
  * Build the wrapper script that sandboxes LLM-generated code.
  * Key features:
  * - Patches writeFile to use write('nodebuffer') + fs.writeFileSync (reliable)
@@ -363,6 +582,7 @@ async function patchPptx(pptxBuffer, runId) {
  * - Resolves string shape arguments in addShape()
  */
 function buildWrapper(code, imageMap) {
+  code = escapeLiteralNewlinesInStrings(code);
   return `
 const _OrigPptxGenJS = require("pptxgenjs");
 const _path = require("path");
