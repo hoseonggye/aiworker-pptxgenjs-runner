@@ -43,45 +43,23 @@ app.post("/run", async (req, res) => {
   const scriptPath = path.join(workDir, "script.js");
 
   try {
-    // Write base64 images to temp files or stream download URLs
-    const imageMap = {};
-    const downloadTasks = [];
-    
-    // Polyfill stream pipeline for Native fetch
+    // Write base64 images to temp files or download presigned URLs — all in parallel
     const { Readable } = require('stream');
     const { pipeline } = require('stream/promises');
+    const imageMap = {};
 
-    for (const [name, val] of Object.entries(images)) {
+    await Promise.all(Object.entries(images).map(async ([name, val]) => {
       const imgPath = path.join(workDir, name);
       imageMap[name] = imgPath;
-      
       if (val.startsWith("http://") || val.startsWith("https://")) {
-        downloadTasks.push(async () => {
-          const fetchRes = await fetch(val);
-          if (!fetchRes.ok) throw new Error(`Failed to fetch ${val}: ${fetchRes.statusText}`);
-          const dest = fs.createWriteStream(imgPath);
-          await pipeline(Readable.fromWeb(fetchRes.body), dest);
-        });
+        const fetchRes = await fetch(val);
+        if (!fetchRes.ok) throw new Error(`Failed to fetch ${val}: ${fetchRes.statusText}`);
+        await pipeline(Readable.fromWeb(fetchRes.body), fs.createWriteStream(imgPath));
       } else {
         fs.writeFileSync(imgPath, Buffer.from(val, "base64"));
       }
-    }
+    }));
 
-    // Limit concurrent downloads to prevent socket exhaustion
-    const CONCURRENCY_LIMIT = 3;
-    const executing = new Set();
-    const results = [];
-    
-    for (const task of downloadTasks) {
-      const p = task().then(() => executing.delete(p));
-      executing.add(p);
-      results.push(p);
-      if (executing.size >= CONCURRENCY_LIMIT) {
-        await Promise.race(executing);
-      }
-    }
-    await Promise.all(results);
-    
     lap("images written/downloaded");
 
     // Build the wrapper script
