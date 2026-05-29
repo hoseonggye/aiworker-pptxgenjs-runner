@@ -93,7 +93,7 @@ app.post("/run", async (req, res) => {
     console.log(`\n${"=".repeat(60)}`);
     console.log(`[RUN ${runId}] Generated script (${scriptPath}):`);
     console.log(`${"=".repeat(60)}`);
-    console.log(wrapper);
+    // console.log(wrapper);
     console.log(`${"=".repeat(60)}\n`);
 
     // Execute the script
