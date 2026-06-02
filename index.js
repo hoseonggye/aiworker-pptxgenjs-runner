@@ -43,14 +43,24 @@ app.post("/run", async (req, res) => {
   const scriptPath = path.join(workDir, "script.js");
 
   try {
-    // Write base64 images to temp files so code can reference them
+    // Write base64 images to temp files or download presigned URLs — all in parallel
+    const { Readable } = require('stream');
+    const { pipeline } = require('stream/promises');
     const imageMap = {};
-    for (const [name, b64] of Object.entries(images)) {
+
+    await Promise.all(Object.entries(images).map(async ([name, val]) => {
       const imgPath = path.join(workDir, name);
-      fs.writeFileSync(imgPath, Buffer.from(b64, "base64"));
       imageMap[name] = imgPath;
-    }
-    lap("images written");
+      if (val.startsWith("http://") || val.startsWith("https://")) {
+        const fetchRes = await fetch(val);
+        if (!fetchRes.ok) throw new Error(`Failed to fetch ${val}: ${fetchRes.statusText}`);
+        await pipeline(Readable.fromWeb(fetchRes.body), fs.createWriteStream(imgPath));
+      } else {
+        fs.writeFileSync(imgPath, Buffer.from(val, "base64"));
+      }
+    }));
+
+    lap("images written/downloaded");
 
     // Build the wrapper script
     const wrapper = buildWrapper(code, imageMap);
@@ -61,7 +71,7 @@ app.post("/run", async (req, res) => {
     console.log(`\n${"=".repeat(60)}`);
     console.log(`[RUN ${runId}] Generated script (${scriptPath}):`);
     console.log(`${"=".repeat(60)}`);
-    console.log(wrapper);
+    // console.log(wrapper);
     console.log(`${"=".repeat(60)}\n`);
 
     // Execute the script

@@ -1,0 +1,36 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: aiworker-predev-app
+
+resources:
+  - ../deployment.yaml
+  - ../service.yaml
+  - ../ingress.yaml
+
+images:
+  - name: agenticaidevacr45141.azurecr.io/aiworker-pptxgenjs-runner
+    newName: agenticaidevacr45141.azurecr.io/aiworker-pptxgenjs-runner-predev
+    newTag: latest
+
+patches:
+  - target:
+      kind: Deployment
+      name: aiworker-pptxgenjs-runner
+    patch: |
+      - op: replace
+        path: /spec/replicas
+        value: 1
+  - target:
+      kind: Ingress
+      name: aiworker-pptxgenjs-runner
+    patch: |
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: pptxgenjs-runner-predev.4.230.72.248.nip.io
+      - op: replace
+        path: /spec/tls/0/secretName
+        value: aiworker-pptxgenjs-runner-predev-tls
+      - op: replace
+        path: /spec/rules/0/host
+        value: pptxgenjs-runner-predev.4.230.72.248.nip.io
