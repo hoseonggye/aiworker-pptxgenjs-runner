@@ -535,25 +535,9 @@ function PptxGenJS() {
     };
 
     // Fix: normalise addChart() data from LLM object format to PptxGenJS array format
-    // and inject default axis styling so chart categories are visible in preview.
     const origAddChart = slide.addChart.bind(slide);
     slide.addChart = function(type, data, opts) {
       const normalised = _normalizeChartData(data);
-      opts = opts || {};
-
-      // Default to showing category axis and making it visible on white backgrounds
-      if (opts.showCatAxis === undefined) opts.showCatAxis = true;
-      if (opts.catAxisHidden !== undefined) delete opts.catAxisHidden;
-
-      if (opts.catAxisLabelColor === undefined) opts.catAxisLabelColor = '333333';
-      if (opts.valAxisLabelColor === undefined) opts.valAxisLabelColor = '333333';
-
-      if (opts.catAxisLabelFontSize === undefined) opts.catAxisLabelFontSize = 11;
-      if (opts.valAxisLabelFontSize === undefined) opts.valAxisLabelFontSize = 10;
-
-      if (opts.showLegend && opts.legendColor === undefined) opts.legendColor = '333333';
-      if (opts.showLegend && opts.legendFontSize === undefined) opts.legendFontSize = 10;
-
       if (normalised !== data) {
         console.log('[wrapper] addChart() data normalised from', typeof data, 'to array of', normalised ? normalised.length : 0, 'series');
       }
