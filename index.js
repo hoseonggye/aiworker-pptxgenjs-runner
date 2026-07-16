@@ -25,7 +25,7 @@ app.get("/health", (_req, res) => {
  * Returns: PPTX binary file
  */
 app.post("/run", async (req, res) => {
-  const { code, images = {} } = req.body;
+  const { code, images = {}, roundedImages = {}, shapeGeoms = [] } = req.body;
 
   if (!code || typeof code !== "string") {
     return res.status(400).json({ error: "code field is required" });
@@ -61,6 +61,20 @@ app.post("/run", async (req, res) => {
     }));
 
     lap("images written/downloaded");
+
+    // Map rounded-corner source images to content hashes so we can locate them in the
+    // generated PPTX (PptxGenJS renames media to imageN.ext, losing the original name).
+    const crypto = require("crypto");
+    const roundedHashes = {}; // sha256(fileBytes) -> roundRect adj (OOXML val units)
+    for (const [name, adj] of Object.entries(roundedImages || {})) {
+      const p = imageMap[name];
+      try {
+        if (p && fs.existsSync(p)) {
+          const h = crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+          roundedHashes[h] = adj;
+        }
+      } catch (_) { /* ignore unreadable source */ }
+    }
 
     // Build the wrapper script
     const wrapper = buildWrapper(code, imageMap);
@@ -122,7 +136,7 @@ app.post("/run", async (req, res) => {
 
     console.log(`[RUN ${runId}] Success! Sending ${pptxFile}`);
     let pptxBuffer = fs.readFileSync(path.join(workDir, pptxFile));
-    pptxBuffer = await patchPptx(pptxBuffer, runId);
+    pptxBuffer = await patchPptx(pptxBuffer, runId, roundedHashes, shapeGeoms);
     lap(`pptx read (${pptxBuffer.length} bytes)`);
     res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.presentationml.presentation");
     res.setHeader("Content-Disposition", `attachment; filename="output.pptx"`);
@@ -151,7 +165,26 @@ app.post("/run", async (req, res) => {
  * Strategy: load the ZIP, collect which slideMasterN.xml files actually exist,
  * then strip any Override entry whose file is absent.
  */
-async function patchPptx(pptxBuffer, runId) {
+/** Build an OOXML <a:custGeom> from points (inches, shape-relative) + shape ext (EMU). */
+function buildCustGeom(points, close, cx, cy) {
+  const EMU = 914400;
+  const clamp = (v, max) => Math.max(0, Math.min(max, Math.round(v)));
+  const pos = points.filter((p) => Array.isArray(p) && p.length >= 2);
+  let d = "";
+  pos.forEach((p, i) => {
+    const px = clamp(p[0] * EMU, cx);
+    const py = clamp(p[1] * EMU, cy);
+    d += i === 0
+      ? `<a:moveTo><a:pt x="${px}" y="${py}"/></a:moveTo>`
+      : `<a:lnTo><a:pt x="${px}" y="${py}"/></a:lnTo>`;
+  });
+  if (close) d += "<a:close/>";
+  return `<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/>` +
+    `<a:rect l="0" t="0" r="${cx}" b="${cy}"/>` +
+    `<a:pathLst><a:path w="${cx}" h="${cy}">${d}</a:path></a:pathLst></a:custGeom>`;
+}
+
+async function patchPptx(pptxBuffer, runId, roundedHashes = {}, shapeGeoms = []) {
   let JSZip;
   try {
     JSZip = require("jszip");
@@ -353,6 +386,114 @@ async function patchPptx(pptxBuffer, runId) {
       changed = true;
     }
 
+    // ── Fix 6: Rounded-rectangle corners on content images ──
+    // PptxGenJS has no API to round image corners (rounding:true = full ellipse), so we
+    // inject <a:prstGeom prst="roundRect"> into the <p:pic> whose media matches a source
+    // image flagged as rounded (matched by content hash — filenames are lost on export).
+    if (roundedHashes && Object.keys(roundedHashes).length) {
+      try {
+        const crypto = require("crypto");
+        // media basename -> adj
+        const mediaAdj = {};
+        for (const f of Object.keys(zip.files)) {
+          if (!f.startsWith("ppt/media/") || zip.files[f].dir) continue;
+          const data = await zip.files[f].async("nodebuffer");
+          const h = crypto.createHash("sha256").update(data).digest("hex");
+          if (h in roundedHashes) mediaAdj[f.split("/").pop()] = roundedHashes[h];
+        }
+        if (Object.keys(mediaAdj).length) {
+          const slideFiles6 = Object.keys(zip.files).filter((f) => /^ppt\/slides\/slide\d+\.xml$/.test(f));
+          for (const sf of slideFiles6) {
+            const relsPath = sf.replace(/slides\/(slide\d+\.xml)$/, "slides/_rels/$1.rels");
+            if (!zip.files[relsPath]) continue;
+            const relsXml = await zip.files[relsPath].async("string");
+            const rid2media = {};
+            // Attribute-order-independent: match each Relationship tag, then pull Id/Target.
+            const relRe = /<Relationship\b[^>]*\/>/g;
+            let rel;
+            while ((rel = relRe.exec(relsXml)) !== null) {
+              const id = (rel[0].match(/\bId="([^"]+)"/) || [])[1];
+              const tgt = (rel[0].match(/\bTarget="([^"]+)"/) || [])[1];
+              if (id && tgt) rid2media[id] = tgt.split("/").pop();
+            }
+            const roundedRids = new Set(
+              Object.entries(rid2media).filter(([, media]) => media in mediaAdj).map(([rid]) => rid)
+            );
+            if (!roundedRids.size) continue;
+            let xml = await zip.files[sf].async("string");
+            let n = 0;
+            xml = xml.replace(/<p:pic\b[\s\S]*?<\/p:pic>/g, (picBlock) => {
+              const em = picBlock.match(/r:embed="([^"]+)"/);
+              if (!em || !roundedRids.has(em[1])) return picBlock;
+              const adj = mediaAdj[rid2media[em[1]]];
+              const geomXml =
+                `<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val ${adj}"/></a:avLst></a:prstGeom>`;
+              n++;
+              if (/<a:prstGeom\b[\s\S]*?<\/a:prstGeom>/.test(picBlock)) {
+                return picBlock.replace(/<a:prstGeom\b[\s\S]*?<\/a:prstGeom>/, geomXml);
+              }
+              if (/<a:prstGeom\b[^>]*\/>/.test(picBlock)) {
+                return picBlock.replace(/<a:prstGeom\b[^>]*\/>/, geomXml);
+              }
+              if (picBlock.includes("</a:xfrm>")) {
+                return picBlock.replace("</a:xfrm>", "</a:xfrm>" + geomXml);
+              }
+              return picBlock.replace("</p:spPr>", geomXml + "</p:spPr>");
+            });
+            if (n > 0) {
+              zip.file(sf, xml);
+              changed = true;
+              console.log(`[RUN ${runId}] patch ${sf}: rounded corners on ${n} image(s)`);
+            }
+          }
+        }
+      } catch (e) {
+        console.warn(`[RUN ${runId}] rounded-corner injection failed:`, e.message);
+      }
+    }
+
+    // ── Fix 7: Freeform (custGeom) shapes ──
+    // The LLM emits a placeholder shape at the correct bounding box; replace its geometry with
+    // the real freeform path (built as OOXML custGeom), matched by bbox. Unmatched shapes stay.
+    if (Array.isArray(shapeGeoms) && shapeGeoms.length) {
+      try {
+        const EMU = 914400, TOL = 0.06;
+        const slideFiles7 = Object.keys(zip.files).filter((f) => /^ppt\/slides\/slide\d+\.xml$/.test(f));
+        for (const sf of slideFiles7) {
+          let xml = await zip.files[sf].async("string");
+          let n = 0;
+          xml = xml.replace(/<p:sp(?:\s[^>]*)?>[\s\S]*?<\/p:sp>/g, (sp) => {
+            if (!/<a:prstGeom\b/.test(sp) && !/<a:custGeom\b/.test(sp)) return sp;
+            const off = sp.match(/<a:off\s+x="(-?\d+)"\s+y="(-?\d+)"\s*\/>/);
+            const ext = sp.match(/<a:ext\s+cx="(\d+)"\s+cy="(\d+)"\s*\/>/);
+            if (!off || !ext) return sp;
+            const x = (+off[1]) / EMU, y = (+off[2]) / EMU;
+            const cx = +ext[1], cy = +ext[2];
+            const w = cx / EMU, h = cy / EMU;
+            const m = shapeGeoms.find((g) =>
+              g && g.left != null &&
+              Math.abs(g.left - x) <= TOL && Math.abs(g.top - y) <= TOL &&
+              Math.abs(g.width - w) <= TOL && Math.abs(g.height - h) <= TOL &&
+              Array.isArray(g.points) && g.points.length >= 2);
+            if (!m) return sp;
+            const geom = buildCustGeom(m.points, m.close, cx, cy);
+            n++;
+            if (/<a:prstGeom\b[\s\S]*?<\/a:prstGeom>/.test(sp)) return sp.replace(/<a:prstGeom\b[\s\S]*?<\/a:prstGeom>/, geom);
+            if (/<a:prstGeom\b[^>]*\/>/.test(sp)) return sp.replace(/<a:prstGeom\b[^>]*\/>/, geom);
+            if (/<a:custGeom\b[\s\S]*?<\/a:custGeom>/.test(sp)) return sp.replace(/<a:custGeom\b[\s\S]*?<\/a:custGeom>/, geom);
+            return sp;
+          });
+          if (n > 0) {
+            zip.file(sf, xml);
+            changed = true;
+            console.log(`[RUN ${runId}] patch ${sf}: injected ${n} freeform custGeom`);
+          }
+        }
+      } catch (e) {
+        console.warn(`[RUN ${runId}] freeform injection failed:`, e.message);
+      }
+    }
+
     if (!changed) return pptxBuffer;
 
     const fixed = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
@@ -373,6 +514,12 @@ async function patchPptx(pptxBuffer, runId) {
  * - Resolves string shape arguments in addShape()
  */
 function buildWrapper(code, imageMap) {
+  // Neutralize LLM re-declarations of the injected `images` var. A `const images = ...` (or `let`)
+  // shadows the injected binding and self-references it before init → TDZ crash
+  // ("Cannot access 'images' before initialization"). Rename the throwaway declaration so later
+  // `images[...]` references resolve to our injected var instead.
+  code = code.replace(/\b(const|let|var)\s+images\b/g, "$1 _droppedImages");
+
   return `
 const _OrigPptxGenJS = require("pptxgenjs");
 const _path = require("path");
@@ -521,7 +668,18 @@ function PptxGenJS() {
     // Fix: resolve string/alias shape names
     const origAddShape = slide.addShape.bind(slide);
     slide.addShape = function(shapeArg, opts) {
-      return origAddShape(_resolveShape(shapeArg), opts);
+      const resolved = _resolveShape(shapeArg);
+      // Guard: a CUSTOM_GEOMETRY with no (or <2) positional points renders as an INVISIBLE
+      // shape — the block silently disappears. Fall back to a rectangle so it stays visible.
+      if (resolved === _rawShapes.CUSTOM_GEOMETRY) {
+        const pts = opts && Array.isArray(opts.points) ? opts.points : [];
+        const positional = pts.filter(p => p && typeof p === 'object' && typeof p.x === 'number');
+        if (positional.length < 2) {
+          console.warn('[wrapper] CUSTOM_GEOMETRY without points -> RECTANGLE fallback (kept visible)');
+          return origAddShape(_rawShapes.RECTANGLE, opts);
+        }
+      }
+      return origAddShape(resolved, opts);
     };
 
     // Fix: skip addImage() calls where path/data is undefined (missing images key)
@@ -542,6 +700,24 @@ function PptxGenJS() {
         console.log('[wrapper] addChart() data normalised from', typeof data, 'to array of', normalised ? normalised.length : 0, 'series');
       }
       return origAddChart(type, normalised, opts);
+    };
+
+    // Fix: coerce bare strings inside an addText() runs array into { text } objects.
+    // PptxGenJS sets item.options on each run and crashes on a raw string
+    // ("Cannot create property 'options' on string"). LLMs sometimes mix strings
+    // and objects in the array despite the prompt forbidding it.
+    const origAddText = slide.addText.bind(slide);
+    slide.addText = function(text, opts) {
+      let t = text;
+      if (Array.isArray(t)) {
+        let coerced = false;
+        t = t.map(item => {
+          if (typeof item === 'string') { coerced = true; return { text: item }; }
+          return item;
+        });
+        if (coerced) console.warn('[wrapper] addText(): coerced bare string run(s) to { text } objects');
+      }
+      return origAddText(t, opts);
     };
 
     return slide;
@@ -612,7 +788,12 @@ var PPTXGENJS = PptxGenJS;
 `;
 }
 
-const PORT = process.env.PORT || 8002;
-app.listen(PORT, () => {
-  console.log(`pptxgenjs-runner listening on port ${PORT}`);
-});
+// Export internals for testing; only start the server when run directly.
+module.exports = { app, patchPptx, buildWrapper };
+
+if (require.main === module) {
+  const PORT = process.env.PORT || 8002;
+  app.listen(PORT, () => {
+    console.log(`pptxgenjs-runner listening on port ${PORT}`);
+  });
+}
