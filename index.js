@@ -184,6 +184,31 @@ function buildCustGeom(points, close, cx, cy) {
     `<a:pathLst><a:path w="${cx}" h="${cy}">${d}</a:path></a:pathLst></a:custGeom>`;
 }
 
+/** Build an OOXML <a:custGeom> verbatim from raw path segments (original path-space
+ * coords + path w/h). Reproduces the exact source geometry — curves and all — by
+ * letting the renderer scale the path to the shape ext, instead of tracing re-sampled,
+ * re-scaled line points. `raw` is a list of { w, h, cmds:[{t,p|wR,hR,st,sw}] }. */
+function buildCustGeomRaw(raw) {
+  const pt = (p) => `<a:pt x="${Math.round(p[0])}" y="${Math.round(p[1])}"/>`;
+  let maxW = 0, maxH = 0;
+  const paths = raw.map((path) => {
+    maxW = Math.max(maxW, path.w); maxH = Math.max(maxH, path.h);
+    let d = "";
+    for (const c of path.cmds || []) {
+      if (c.t === "m" && c.p) d += `<a:moveTo>${pt(c.p[0])}</a:moveTo>`;
+      else if (c.t === "l" && c.p) d += `<a:lnTo>${pt(c.p[0])}</a:lnTo>`;
+      else if (c.t === "c" && c.p) d += `<a:cubicBezTo>${c.p.map(pt).join("")}</a:cubicBezTo>`;
+      else if (c.t === "q" && c.p) d += `<a:quadBezTo>${c.p.map(pt).join("")}</a:quadBezTo>`;
+      else if (c.t === "a") d += `<a:arcTo wR="${c.wR}" hR="${c.hR}" stAng="${c.st}" swAng="${c.sw}"/>`;
+      else if (c.t === "z") d += "<a:close/>";
+    }
+    return `<a:path w="${path.w}" h="${path.h}">${d}</a:path>`;
+  }).join("");
+  return `<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/>` +
+    `<a:rect l="0" t="0" r="${maxW}" b="${maxH}"/>` +
+    `<a:pathLst>${paths}</a:pathLst></a:custGeom>`;
+}
+
 async function patchPptx(pptxBuffer, runId, roundedHashes = {}, shapeGeoms = []) {
   let JSZip;
   try {
@@ -476,7 +501,9 @@ async function patchPptx(pptxBuffer, runId, roundedHashes = {}, shapeGeoms = [])
               Math.abs(g.width - w) <= TOL && Math.abs(g.height - h) <= TOL &&
               Array.isArray(g.points) && g.points.length >= 2);
             if (!m) return sp;
-            const geom = buildCustGeom(m.points, m.close, cx, cy);
+            const geom = (Array.isArray(m.raw) && m.raw.length)
+              ? buildCustGeomRaw(m.raw)
+              : buildCustGeom(m.points, m.close, cx, cy);
             n++;
             if (/<a:prstGeom\b[\s\S]*?<\/a:prstGeom>/.test(sp)) return sp.replace(/<a:prstGeom\b[\s\S]*?<\/a:prstGeom>/, geom);
             if (/<a:prstGeom\b[^>]*\/>/.test(sp)) return sp.replace(/<a:prstGeom\b[^>]*\/>/, geom);
