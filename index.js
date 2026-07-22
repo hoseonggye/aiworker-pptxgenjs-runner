@@ -244,14 +244,15 @@ async function patchPptx(pptxBuffer, runId) {
       (f) => /^ppt\/(slides|slideLayouts|slideMasters)\/[^/]+\.xml$/.test(f)
     );
     const clampRules = [
-      // a:alpha val — percentage × 1000, range 0..100000
+      // a:alpha val — percentage × 1000, range 0..100000 (inclusive max OK)
       { re: /(<a:alpha\s+val=")(\d+)(")/g, max: 100000 },
-      // blurRad — EMUs, max 2147483647 but practical limit ~20M
+      // blurRad — EMUs, practical inclusive cap ~20M
       { re: /(blurRad=")(\d+)(")/g, max: 20000000 },
-      // dist — EMUs
+      // dist — EMUs (inclusive cap)
       { re: /((?:^|[\s"])dist=")(\d+)(")/g, max: 20000000 },
-      // dir — 60000ths of a degree, max 21600000 (360°)
-      { re: /((?:^|[\s"])dir=")(\d+)(")/g, max: 21600000 },
+      // dir — ST_PositiveFixedAngle: 60000ths of a degree, must be < 21600000
+      // (EXCLUSIVE; 21600000 == 360deg is invalid). Wrap overflow into [0, max).
+      { re: /((?:^|[\s"])dir=")(\d+)(")/g, max: 21600000, wrap: true },
     ];
     for (const xf of xmlFiles) {
       let xml = await zip.files[xf].async("string");
@@ -259,8 +260,17 @@ async function patchPptx(pptxBuffer, runId) {
       for (const rule of clampRules) {
         xml = xml.replace(rule.re, (match, pre, valStr, post) => {
           const val = parseInt(valStr, 10);
+          if (rule.wrap) {
+            // Exclusive upper bound: only values >= max are invalid.
+            if (val < rule.max) return match;
+            const wrapped = val % rule.max; // always in [0, max)
+            console.log(`[RUN ${runId}] patch ${xf}: wrapped ${pre.trim()}${val} -> ${wrapped}`);
+            changed = true;
+            fileChanged = true;
+            return `${pre}${wrapped}${post}`;
+          }
           if (val <= rule.max) return match;
-          const clamped = Math.min(val, rule.max);
+          const clamped = rule.max; // val > max here, so Math.min(val, max) == max
           console.log(`[RUN ${runId}] patch ${xf}: clamped ${pre.trim()}${val} -> ${clamped}`);
           changed = true;
           fileChanged = true;
@@ -612,7 +622,11 @@ var PPTXGENJS = PptxGenJS;
 `;
 }
 
-const PORT = process.env.PORT || 8002;
-app.listen(PORT, () => {
-  console.log(`pptxgenjs-runner listening on port ${PORT}`);
-});
+if (require.main === module) {
+  const PORT = process.env.PORT || 8002;
+  app.listen(PORT, () => {
+    console.log(`pptxgenjs-runner listening on port ${PORT}`);
+  });
+}
+
+module.exports = { patchPptx };

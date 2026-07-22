@@ -1,1 +1,10 @@
 /node_modules
+
+# Python tooling (tools/validate_ooxml)
+__pycache__/
+*.pyc
+
+# Local env & generated artifacts — never commit
+.env
+/out/
+*.pptx
