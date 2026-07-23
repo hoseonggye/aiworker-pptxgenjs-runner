@@ -209,6 +209,53 @@ function buildCustGeomRaw(raw) {
     `<a:pathLst>${paths}</a:pathLst></a:custGeom>`;
 }
 
+// Compute a normAutofit fontScale (%) for a <p:sp> whose text overflows its box.
+// PptxGenJS emits a bare <a:normAutofit/> for fit:'shrink', but the "shrink" only
+// works if a fontScale is precomputed — LibreOffice/PptxGenJS never compute it, so
+// the text renders full-size and overflows (title bleeds onto the subtitle, list
+// titles run into their description column). Here the .pptx already holds the
+// RESOLVED text (dynamic values are literal <a:t> runs by now), so we can estimate
+// wrapped-line height against the box and pick a scale that fits. Returns a percent
+// in [40,100]; 100 means "no shrink needed". Heuristic (avg glyph ≈ 0.55×fontSize,
+// line height ≈ 1.2×fontSize) — approximate, but far better than no shrink at all.
+const _EMU = 914400;
+function computeAutofitScale(spXml) {
+  const ext = spXml.match(/<a:ext\s+cx="(\d+)"\s+cy="(\d+)"\s*\/>/);
+  if (!ext) return 100; // inherited geometry — can't measure, leave as-is
+  const cx = +ext[1], cy = +ext[2];
+  const bodyPr = (spXml.match(/<a:bodyPr\b[^>]*>/) || spXml.match(/<a:bodyPr\b[^>]*\/>/) || [""])[0];
+  const ins = (re, def) => { const m = bodyPr.match(re); return m ? +m[1] : def; };
+  const lIns = ins(/lIns="(-?\d+)"/, 91440), rIns = ins(/rIns="(-?\d+)"/, 91440);
+  const tIns = ins(/tIns="(-?\d+)"/, 45720), bIns = ins(/bIns="(-?\d+)"/, 45720);
+  const innerW = Math.max(0.1, (cx - lIns - rIns) / _EMU);
+  const innerH = Math.max(0.1, (cy - tIns - bIns) / _EMU);
+
+  const paras = spXml.match(/<a:p>[\s\S]*?<\/a:p>/g) || [];
+  const items = [];
+  for (const p of paras) {
+    const text = [...p.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)]
+      .map((m) => m[1]).join("").replace(/&[a-z]+;/gi, "x");
+    const brs = (p.match(/<a:br\b[^>]*\/?>/g) || []).length;
+    const szs = [...p.matchAll(/\bsz="(\d+)"/g)].map((m) => +m[1]);
+    const fs = (szs.length ? Math.max(...szs) : 1800) / 100; // pt
+    items.push({ len: text.length, brs, fs });
+  }
+  if (!items.some((it) => it.len > 0)) return 100; // no measurable text
+
+  const maxFs = Math.max(...items.map((it) => it.fs));
+  for (let pct = 100; pct >= 40; pct -= 5) {
+    let lines = 0;
+    for (const it of items) {
+      const fs = (it.fs * pct) / 100;
+      const charsPerLine = Math.max(1, innerW / ((0.55 * fs) / 72));
+      lines += Math.max(1, Math.ceil(it.len / charsPerLine)) + it.brs;
+    }
+    const neededH = lines * (((maxFs * pct) / 100 / 72) * 1.2);
+    if (neededH <= innerH) return pct;
+  }
+  return 40; // floor — never shrink below 40% (keep it readable, accept slight overflow)
+}
+
 async function patchPptx(pptxBuffer, runId, roundedHashes = {}, shapeGeoms = []) {
   let JSZip;
   try {
@@ -591,6 +638,38 @@ async function patchPptx(pptxBuffer, runId, roundedHashes = {}, shapeGeoms = [])
       }
     } catch (e) {
       console.warn(`[RUN ${runId}] unused-DEFAULT-layout removal failed:`, e.message);
+    }
+
+    // ── Fix 9: Precompute normAutofit fontScale so "shrink text on overflow" renders ──
+    // PptxGenJS emits a bare <a:normAutofit/> for fit:'shrink' but never computes the
+    // scale, so renderers show full-size text that overflows its box. Estimate the
+    // fit against the box (text is resolved literals by now) and inject fontScale +
+    // lnSpcReduction so LibreOffice/PowerPoint actually shrink the text.
+    try {
+      const slideFiles9 = Object.keys(zip.files).filter((f) => /^ppt\/slides\/slide\d+\.xml$/.test(f));
+      for (const sf of slideFiles9) {
+        let xml = await zip.files[sf].async("string");
+        let n = 0;
+        xml = xml.replace(/<p:sp(?:\s[^>]*)?>[\s\S]*?<\/p:sp>/g, (sp) => {
+          if (!/<a:normAutofit\s*\/>/.test(sp)) return sp; // only bare (uncomputed) autofit
+          let pct;
+          try { pct = computeAutofitScale(sp); } catch { return sp; }
+          if (pct == null || pct >= 100) return sp;
+          const lnRed = pct <= 70 ? 20000 : 10000;
+          n++;
+          return sp.replace(
+            /<a:normAutofit\s*\/>/,
+            `<a:normAutofit fontScale="${pct * 1000}" lnSpcReduction="${lnRed}"/>`,
+          );
+        });
+        if (n > 0) {
+          zip.file(sf, xml);
+          changed = true;
+          console.log(`[RUN ${runId}] patch ${sf}: computed autofit fontScale for ${n} text box(es)`);
+        }
+      }
+    } catch (e) {
+      console.warn(`[RUN ${runId}] autofit fontScale injection failed:`, e.message);
     }
 
     if (!changed) return pptxBuffer;
