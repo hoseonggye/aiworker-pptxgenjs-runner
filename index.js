@@ -521,6 +521,78 @@ async function patchPptx(pptxBuffer, runId, roundedHashes = {}, shapeGeoms = [])
       }
     }
 
+    // ── Fix 8: Remove PPTXGenJS's unused auto-generated "DEFAULT" layout ──
+    // PPTXGenJS always creates one extra slideLayout named "DEFAULT" alongside any
+    // real defineSlideMaster() layouts, even when every addSlide() names a real
+    // master. It carries no content and no slide ever uses it, but it inflates the
+    // layout count PowerPoint shows in Slide Master view (e.g. 11 instead of the
+    // template's 10). Remove it ONLY when a slide-by-slide scan confirms zero
+    // slides reference it — never touch a layout that is actually in use.
+    try {
+      const usedLayoutFiles = new Set();
+      for (const sf of Object.keys(zip.files).filter((f) => /^ppt\/slides\/_rels\/slide\d+\.xml\.rels$/.test(f))) {
+        const relsXml = await zip.files[sf].async("string");
+        for (const m of relsXml.matchAll(/Target="(?:\.\.\/)?slideLayouts\/(slideLayout\d+\.xml)"/g)) {
+          usedLayoutFiles.add(m[1]);
+        }
+      }
+
+      const masters8 = Object.keys(zip.files).filter((f) => /^ppt\/slideMasters\/slideMaster\d+\.xml$/.test(f));
+      for (const mf of masters8) {
+        const masterRelsPath = mf.replace(/slideMasters\/(slideMaster\d+\.xml)$/, "slideMasters/_rels/$1.rels");
+        if (!zip.files[masterRelsPath]) continue;
+        let masterXml = await zip.files[mf].async("string");
+        let masterRelsXml = await zip.files[masterRelsPath].async("string");
+
+        // rId -> layout filename, restricted to slideLayout relationships.
+        const rid2layout = {};
+        for (const m of masterRelsXml.matchAll(/<Relationship\b[^>]*Id="(rId\d+)"[^>]*Target="(?:\.\.\/)?slideLayouts\/(slideLayout\d+\.xml)"[^>]*\/>/g)) {
+          rid2layout[m[1]] = m[2];
+        }
+
+        for (const [rid, layoutFile] of Object.entries(rid2layout)) {
+          if (usedLayoutFiles.has(layoutFile)) continue; // in use by a real slide — never touch
+          const layoutPath = `ppt/slideLayouts/${layoutFile}`;
+          if (!zip.files[layoutPath]) continue;
+          const layoutXml = await zip.files[layoutPath].async("string");
+          const nameMatch = layoutXml.match(/<p:cSld[^>]*\bname="([^"]*)"/);
+          if (!nameMatch || nameMatch[1] !== "DEFAULT") continue; // only ever remove PptxGenJS's own default
+
+          // Remove the master's <p:sldLayoutId> entry pointing at this rId.
+          const sldLayoutIdRe = new RegExp(`<p:sldLayoutId\\b[^>]*r:id="${rid}"[^>]*/>`);
+          if (!sldLayoutIdRe.test(masterXml)) continue; // structure not as expected — bail, don't guess
+          masterXml = masterXml.replace(sldLayoutIdRe, "");
+
+          // Remove the master's own relationship entry for this rId.
+          const relEntryRe = new RegExp(`<Relationship\\b[^>]*Id="${rid}"[^>]*/>`);
+          if (!relEntryRe.test(masterRelsXml)) continue;
+          masterRelsXml = masterRelsXml.replace(relEntryRe, "");
+
+          // Remove the [Content_Types].xml Override for this layout (if present).
+          const ct = zip.files["[Content_Types].xml"];
+          if (ct) {
+            const ctXml = await ct.async("string");
+            const overrideRe = new RegExp(`<Override\\b[^>]*PartName="/ppt/slideLayouts/${layoutFile}"[^>]*/>`);
+            if (overrideRe.test(ctXml)) {
+              zip.file("[Content_Types].xml", ctXml.replace(overrideRe, ""));
+            }
+          }
+
+          zip.remove(layoutPath);
+          const layoutRelsPath = layoutPath.replace(/slideLayouts\/(slideLayout\d+\.xml)$/, "slideLayouts/_rels/$1.rels");
+          if (zip.files[layoutRelsPath]) zip.remove(layoutRelsPath);
+
+          changed = true;
+          console.log(`[RUN ${runId}] patch: removed unused DEFAULT layout ${layoutFile} from ${mf}`);
+        }
+
+        zip.file(mf, masterXml);
+        zip.file(masterRelsPath, masterRelsXml);
+      }
+    } catch (e) {
+      console.warn(`[RUN ${runId}] unused-DEFAULT-layout removal failed:`, e.message);
+    }
+
     if (!changed) return pptxBuffer;
 
     const fixed = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
