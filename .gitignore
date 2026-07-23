@@ -1,1 +1,6 @@
 /node_modules
+
+# Local env & generated artifacts — never commit
+.env
+/out/
+*.pptx
