@@ -31,6 +31,20 @@ app.post("/run", async (req, res) => {
     return res.status(400).json({ error: "code field is required" });
   }
 
+  // Deterministic templates carry their real <p:txStyles> (per-outline-level
+  // title/body/other font styles PptxGenJS has no API to author) as an inert
+  // base64 comment — see MasterCodeGenerator.generate_definitions. Harmless to
+  // leave in the executed script; just pull it out for patchPptx.
+  let masterTxStylesXml = "";
+  const txStylesMatch = code.match(/\/\/ __MASTER_TX_STYLES_B64__:(\S+)/);
+  if (txStylesMatch) {
+    try {
+      masterTxStylesXml = Buffer.from(txStylesMatch[1], "base64").toString("utf-8");
+    } catch (_) {
+      masterTxStylesXml = "";
+    }
+  }
+
   const runId = uuidv4();
   const t0 = Date.now();
   const lap = (label) => console.log(`[RUN ${runId}] [TIMING] ${label}: ${Date.now() - t0}ms`);
@@ -136,7 +150,7 @@ app.post("/run", async (req, res) => {
 
     console.log(`[RUN ${runId}] Success! Sending ${pptxFile}`);
     let pptxBuffer = fs.readFileSync(path.join(workDir, pptxFile));
-    pptxBuffer = await patchPptx(pptxBuffer, runId, roundedHashes, shapeGeoms);
+    pptxBuffer = await patchPptx(pptxBuffer, runId, roundedHashes, shapeGeoms, masterTxStylesXml);
     lap(`pptx read (${pptxBuffer.length} bytes)`);
     res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.presentationml.presentation");
     res.setHeader("Content-Disposition", `attachment; filename="output.pptx"`);
@@ -256,7 +270,7 @@ function computeAutofitScale(spXml) {
   return 40; // floor — never shrink below 40% (keep it readable, accept slight overflow)
 }
 
-async function patchPptx(pptxBuffer, runId, roundedHashes = {}, shapeGeoms = []) {
+async function patchPptx(pptxBuffer, runId, roundedHashes = {}, shapeGeoms = [], masterTxStylesXml = "") {
   let JSZip;
   try {
     JSZip = require("jszip");
@@ -670,6 +684,30 @@ async function patchPptx(pptxBuffer, runId, roundedHashes = {}, shapeGeoms = [])
       }
     } catch (e) {
       console.warn(`[RUN ${runId}] autofit fontScale injection failed:`, e.message);
+    }
+
+    // ── Fix 10: Replace the master's generic <p:txStyles> with the template's real one ──
+    // PptxGenJS has no API for per-outline-level (title/body/other, lvl1-9) master
+    // text styles, so it always emits its own generic default. When the template's
+    // real <p:txStyles> was carried through as a comment (see the /run handler),
+    // swap it in — pure text formatting, no image/rels dependencies, so a direct
+    // substitution is safe.
+    if (masterTxStylesXml && masterTxStylesXml.includes("<p:txStyles") && masterTxStylesXml.includes("</p:txStyles>")) {
+      try {
+        const masters9 = Object.keys(zip.files).filter((f) => /^ppt\/slideMasters\/slideMaster\d+\.xml$/.test(f));
+        for (const mf of masters9) {
+          const masterXml = await zip.files[mf].async("string");
+          if (!/<p:txStyles>[\s\S]*?<\/p:txStyles>/.test(masterXml)) continue;
+          const patched = masterXml.replace(/<p:txStyles>[\s\S]*?<\/p:txStyles>/, masterTxStylesXml);
+          if (patched !== masterXml) {
+            zip.file(mf, patched);
+            changed = true;
+            console.log(`[RUN ${runId}] patch ${mf}: replaced generic <p:txStyles> with the template's real one`);
+          }
+        }
+      } catch (e) {
+        console.warn(`[RUN ${runId}] txStyles replacement failed:`, e.message);
+      }
     }
 
     if (!changed) return pptxBuffer;
