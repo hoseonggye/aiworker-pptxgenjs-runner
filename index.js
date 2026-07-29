@@ -657,6 +657,18 @@ function buildWrapper(code, imageMap) {
   // `images[...]` references resolve to our injected var instead.
   code = code.replace(/\b(const|let|var)\s+images\b/g, "$1 _droppedImages");
 
+  // Same TDZ hazard for `PptxGenJS`: some LLM/sample code adds a habitual
+  // `const PptxGenJS = require('pptxgenjs');` at the top, thinking it needs to
+  // import the library itself. `const`/`let` are hoisted (with a temporal dead
+  // zone) to the top of their enclosing block, so that line shadows the
+  // wrapper's own top-level `function PptxGenJS(){...}` for the WHOLE script —
+  // including every earlier `new PptxGenJS()` call, which now throws
+  // "Cannot access 'PptxGenJS' before initialization". Uncaught inside the
+  // async IIFE, so the failure is silent: no file, no stderr, just an empty
+  // "ran but no .pptx" result. Renaming the throwaway declaration removes the
+  // shadow entirely, matching the `images` fix above.
+  code = code.replace(/\b(const|let|var)\s+PptxGenJS\b/g, "$1 _droppedPptxGenJS");
+
   return `
 const _OrigPptxGenJS = require("pptxgenjs");
 const _path = require("path");
