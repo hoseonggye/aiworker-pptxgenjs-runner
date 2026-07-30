@@ -4,11 +4,15 @@
   "description": "Microservice to execute PPTXGenJS code and return generated PPTX",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test \"test/*.test.js\"",
+    "postinstall": "patch-package"
   },
   "dependencies": {
     "express": "^4.19.2",
+    "jszip": "^3.10.1",
     "multer": "^1.4.5-lts.1",
+    "patch-package": "^8.0.1",
     "pptxgenjs": "^4.0.1",
     "uuid": "^14.0.0"
   }
