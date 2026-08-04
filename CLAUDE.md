@@ -51,12 +51,14 @@ POST /run { code, images? }
    - `require('pptxgenjs')` hijacking to return wrapped constructor
    - Auto-fallback `writeFile()` if no .pptx detected and `__pptxInstance` exists
 
-2. **`patchPptx(buffer)`** - Post-processes PPTX ZIP to fix 5 categories of OOXML issues:
+2. **`patchPptx(buffer)`** - Post-processes PPTX ZIP to fix 6 categories of OOXML issues:
    - Ghost slideMaster entries in `[Content_Types].xml`
    - Duplicate `cNvPr` id values within slides
    - Out-of-range attributes (alpha, blurRad, dist, dir)
    - Empty/missing XML elements (`<a:ln/>`, `<a:effectLst/>`, anchor values)
    - Fake PNG files (SVG bytes in .png containers from PPTXGenJS v4+)
+   - Empty placeholder shapes (`<p:sp>` with `<p:ph>` and no text) that PowerPoint
+     renders as "Click to add title / body" prompts
 
 3. **`POST /run` handler** - Orchestrates the flow above with UUID-based run isolation, timing metrics, and structured error responses.
 

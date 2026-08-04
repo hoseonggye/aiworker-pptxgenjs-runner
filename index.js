@@ -363,6 +363,33 @@ async function patchPptx(pptxBuffer, runId) {
       changed = true;
     }
 
+    // ── Fix 6: Remove empty placeholder shapes from slides ──
+    // At write time PPTXGenJS materializes every master placeholder a slide never
+    // filled as an empty <p:sp> carrying <p:ph> — PowerPoint renders those as a
+    // "Click to add title / body" prompt in the exported deck. Generated decks
+    // position all text by explicit coordinates (template layout cloning), so every
+    // slide picked one up. Placeholders that WERE filled via
+    // `addText(txt, { placeholder: 'name' })` carry text and are kept as-is.
+    for (const sf of slideFiles) {
+      const xml = await zip.files[sf].async("string");
+      let removed = 0;
+      // PPTXGenJS never nests <p:sp> inside a group, so a non-greedy match is safe.
+      const stripped = xml.replace(/<p:sp>[\s\S]*?<\/p:sp>/g, (sp) => {
+        if (!/<p:ph[\s>/]/.test(sp)) return sp;
+        const hasText = (sp.match(/<a:t>[\s\S]*?<\/a:t>/g) || []).some(
+          (t) => t.replace(/<\/?a:t>/g, "").trim() !== ""
+        );
+        if (hasText) return sp;
+        removed++;
+        return "";
+      });
+      if (removed) {
+        console.log(`[RUN ${runId}] patch ${sf}: removed ${removed} empty placeholder shape(s)`);
+        zip.file(sf, stripped);
+        changed = true;
+      }
+    }
+
     if (!changed) return pptxBuffer;
 
     const fixed = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
